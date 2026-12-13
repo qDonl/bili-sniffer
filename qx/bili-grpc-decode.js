@@ -1,12 +1,19 @@
 /**
- * bili-sniffer QX 模块 — gRPC/protobuf 响应解码脚本
+ * bili-sniffer 解码模块 — gRPC/protobuf 响应解码脚本
+ * 兼容 Quantumult X 与 Loon 两个运行时(由 qx/bili-sniffer.conf 与
+ * loon/bili-sniffer.plugin 分别引用同一份脚本):
  *
- * 配合 bili-sniffer.conf 使用(rewrite: script-response-body)
+ * - QX:  script-response-body;$response.body 为 Latin-1 字符串,toBytes 无损恢复
+ * - Loon: [Script] response ... requires_body=true, binary_body_mode=true,
+ *         $response.body 直接是 Uint8Array
+ * - 通知: Loon $notification.post / QX $notify 自动适配
+ * - gzip 压缩帧: Loon Build 988+ 用 $utils.ungzip 原生解压;QX 需自行内嵌 inflate
+ *
  * 处理 grpc.biliapi.net 的 gRPC 帧流(HTTP/2 + 5 字节帧头 + protobuf),
- * 解码为 JSON 后通过 console.log(需 QX 日志级别 debug)与 $notify 输出。
+ * 解码为 JSON 后通过 console.log 与系统通知输出。
  *
  * MODE = "log"    : 原样放行响应,不破坏 App(默认,推荐)
- * MODE = "rewrite": 把解码 JSON 重写进响应体,可在网络活动日志直接查看;
+ * MODE = "rewrite": 把解码 JSON 重写进响应体,可在流量日志直接查看;
  *                   注意:App 收到的响应被改写,gRPC 客户端解析会失败,仅临时观察用!
  *
  * schema 来源: github.com/rinnein/bilibili-API-collect grpc_api 目录
@@ -19,12 +26,19 @@ var MAX_BODY = 512 * 1024; // 超过 512KB 的响应跳过,避免脚本卡顿
 
 /* ---------------- 字节工具 ---------------- */
 
-function toBytes(s) {
-  var buf = new Uint8Array(s.length);
-  for (var i = 0; i < s.length; i++) {
-    var c = s.charCodeAt(i);
+function toBytes(body) {
+  if (body && typeof body === "object" && typeof body.length === "number" && typeof body.byteLength === "number") {
+    // Loon binary_body_mode=true:已是字节视图(Uint8Array),原样返回
+    return new Uint8Array(body.buffer, body.byteOffset, body.length);
+  }
+  if (typeof body !== "string") {
+    throw new Error("无法识别的响应体类型: " + typeof body);
+  }
+  var buf = new Uint8Array(body.length);
+  for (var i = 0; i < body.length; i++) {
+    var c = body.charCodeAt(i);
     if (c > 0xff) {
-      throw new Error("响应体不是 Latin-1 透传(码点 " + c + "),QX 已将二进制按 UTF-8 解码导致损坏;请改用 mitmproxy 采集");
+      throw new Error("响应体不是 Latin-1 透传(码点 " + c + "),QX 已将二进制按 UTF-8 解码导致损坏;请改用 Loon binary_body_mode 或 mitmproxy 采集");
     }
     buf[i] = c;
   }
@@ -177,6 +191,14 @@ function guessDelimited(payload) {
 
 /* ---------------- gRPC 帧流 ---------------- */
 
+// gzip 压缩帧解压:Loon Build 988+ 有原生 $utils.ungzip;QX 无此 API
+function inflateFrame(payload) {
+  if (typeof $utils !== "undefined" && $utils && typeof $utils.ungzip === "function") {
+    return new Uint8Array($utils.ungzip(payload));
+  }
+  throw new Error("存在 gzip 压缩帧:当前运行环境无 $utils.ungzip(Loon Build 988+ 原生支持;QX 需内嵌纯 JS inflate 并在此解压)");
+}
+
 function parseGrpcFrames(buf) {
   if (buf.length < 5) throw new Error("响应体太短,不是 gRPC 帧流");
   var frames = [], off = 0;
@@ -185,8 +207,8 @@ function parseGrpcFrames(buf) {
     var len = ((buf[off + 1] << 24) | (buf[off + 2] << 16) | (buf[off + 3] << 8) | buf[off + 4]) >>> 0;
     if (flag !== 0 && flag !== 1) throw new Error("首字节 " + flag + " 不是压缩标志,响应可能不是 gRPC 帧流(或 QX 以 base64 透传)");
     if (len > buf.length - off - 5) throw new Error("帧长度 " + len + " 超出剩余字节,帧流不完整");
-    if (flag === 1) throw new Error("存在 gzip 压缩帧:请内嵌纯 JS inflate(如 pako inflate.min.js)并在此解压 payload");
-    frames.push(buf.slice(off + 5, off + 5 + len));
+    var payload = buf.slice(off + 5, off + 5 + len);
+    frames.push(flag === 1 ? inflateFrame(payload) : payload);
     off += 5 + len;
   }
   if (frames.length === 0) throw new Error("未解析出任何帧");
@@ -294,6 +316,18 @@ function toJSON(v) {
   return JSON.stringify(v, function (k, x) { return typeof x === "bigint" ? x.toString() : x; }, 2);
 }
 
+function notify(title, subtitle, content) {
+  try {
+    if (typeof $notification !== "undefined" && $notification && typeof $notification.post === "function") {
+      $notification.post(title, subtitle, content); // Loon
+      return;
+    }
+    if (typeof $notify === "function") $notify(title, subtitle, content); // QX
+  } catch (e) {
+    console.log("[bili-sniffer] 通知失败: " + e.message);
+  }
+}
+
 function decodeBody(bytes) {
   try {
     return parseGrpcFrames(bytes);
@@ -304,9 +338,8 @@ function decodeBody(bytes) {
 }
 
 function main() {
-  if (typeof $response === "undefined" || !$response || typeof $response.body !== "string") { $done({}); return; }
-  var raw = $response.body;
-  var bytes = toBytes(raw);
+  if (typeof $response === "undefined" || !$response || !$response.body) { $done({}); return; }
+  var bytes = toBytes($response.body);
   if (bytes.length > MAX_BODY) {
     console.log("[bili-sniffer] 跳过超大响应 " + bytes.length + "B: " + $request.url);
     $done({});
@@ -322,13 +355,11 @@ function main() {
   }
   var text = toJSON(out);
   console.log("[bili-sniffer] " + url + (routeType ? " (" + routeType + ")" : "") + "\n" + text);
-  if (typeof $notify === "function") {
-    $notify("bili-sniffer", url.replace(/^https:\/\/grpc\.biliapi\.net\//, ""), text.slice(0, 280));
-  }
+  notify("bili-sniffer", url.replace(/^https:\/\/grpc\.biliapi\.net\//, ""), text.slice(0, 280));
   $done(MODE === "rewrite" ? { body: text } : {});
 }
 
-if (typeof $response !== "undefined" && $response && typeof $response.body === "string") {
+if (typeof $response !== "undefined" && $response && $response.body) {
   try {
     main();
   } catch (e) {

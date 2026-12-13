@@ -1,0 +1,36 @@
+#!name = bili-sniffer
+#!desc = B 站 gRPC/protobuf 响应抓包解码:MITM 解密 grpc.biliapi.net,把 protobuf 响应解码为 JSON,输出到脚本日志(日志页)与系统通知;不改写响应、不破坏 App。仅供个人学习研究。
+#!author = qDonl
+#!homepage = https://github.com/qDonl/bili-sniffer
+#!date = 2026-12-13
+#!tag = 抓包解码, 哔哩哔哩, protobuf
+#!type = normal
+#!loon_version = 3.5.1(983)
+
+# ============================================================
+# bili-sniffer Loon 插件
+#
+# 安装(二选一):
+# 1) Loon App 内:配置页 → 插件 → 右上角 "+" → URL 方式添加:
+#    https://raw.githubusercontent.com/qDonl/bili-sniffer/main/loon/bili-sniffer.plugin
+# 2) 配置文件 [Plugin] 段追加一行(插件即热更新):
+#    https://raw.githubusercontent.com/qDonl/bili-sniffer/main/loon/bili-sniffer.plugin, tag=bili-sniffer
+#
+# 使用前提:
+# - Loon 版本 ≥ 3.5.1(Build 983),新版 [Script] 语法
+# - 已开启「MitM 域名解析/证书」:插件自带 [Mitm] hostname,
+#   同时需在 Loon 中信任其 CA 证书(配置页 → MITM → 证书)
+# - 查看结果:Loon 日志页(脚本日志)看 console.log 输出的 JSON;
+#   每条解码同时发系统通知($notification.post)
+# - gzip 压缩帧:Loon Build 988+ 用 $utils.ungzip 原生解压,
+#   无需额外配置
+#
+# 说明:脚本与 QX 模块共用同一份解码器(qx/bili-grpc-decode.js),
+# binary_body_mode=true 时 $response.body 直接是 Uint8Array,无损。
+# ============================================================
+
+[Script]
+response if ${url} ~= /^https:\/\/grpc\.biliapi\.net\// then script("https://raw.githubusercontent.com/qDonl/bili-sniffer/main/qx/bili-grpc-decode.js") with tag="bili-sniffer-grpc-decode", timeout=20, requires_body=true, binary_body_mode=true
+
+[Mitm]
+hostname = grpc.biliapi.net, api.bilibili.com, app.bilibili.com
